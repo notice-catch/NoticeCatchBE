@@ -64,7 +64,7 @@ public interface NoticeRepository extends JpaRepository<Notice, Long> {
             "WHERE n.notified = false")
     List<Notice> findByNotifiedFalse();
 
-    // AI 요약 배치 대상 — 아직 요약이 생성되지 않은 공지를 오래된 순으로 한 번에 BATCH_SIZE만큼만 가져온다
+    // AI 요약 배치 대상 — 아직 요약이 생성되지 않은 공지를 오래된 순으로 가져온다(배치가 실패 대기 중인 건을 건너뛰고 BATCH_SIZE건만 처리)
     @Query("SELECT n FROM Notice n WHERE n.noticeSummary IS NULL ORDER BY n.id ASC")
     List<Notice> findByNoticeSummaryIsNull(Pageable pageable);
 }

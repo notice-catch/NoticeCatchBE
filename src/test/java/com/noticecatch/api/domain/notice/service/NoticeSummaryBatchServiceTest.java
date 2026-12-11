@@ -10,6 +10,11 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.data.domain.PageRequest;
 
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.util.ArrayList;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -18,6 +23,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.BDDMockito.given;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
 @ExtendWith(MockitoExtension.class)
@@ -104,5 +110,54 @@ class NoticeSummaryBatchServiceTest {
         assertThatCode(() -> noticeSummaryBatchService.summarizePendingNotices()).doesNotThrowAnyException();
 
         verify(noticeSummaryPersistenceService).saveSummary(2L, succeedingSummary);
+    }
+
+    @Test
+    void 계속_실패하는_공지가_앞에_쌓여도_다음_주기에는_새_공지를_요약한다() {
+        Instant t0 = Instant.parse("2026-12-11T00:00:00Z");
+        noticeSummaryBatchService.setClock(Clock.fixed(t0, ZoneId.of("UTC")));
+        List<Notice> candidates = new ArrayList<>();
+        for (long id = 1; id <= 5; id++) {
+            candidates.add(notice(id, "거절 공지" + id, "본문"));
+        }
+        Notice fresh = notice(6L, "새 공지", "본문6");
+        candidates.add(fresh);
+        AiSummaryDto summary = summary();
+        given(noticeRepository.findByNoticeSummaryIsNull(any(PageRequest.class))).willReturn(candidates);
+        for (long id = 1; id <= 5; id++) {
+            given(geminiSummaryService.generateSummary("거절 공지" + id, "본문")).willThrow(new RuntimeException("안전 필터"));
+        }
+        given(geminiSummaryService.generateSummary("새 공지", "본문6")).willReturn(summary);
+
+        // 1주기: 오래된 5건을 시도해 모두 실패
+        noticeSummaryBatchService.summarizePendingNotices();
+        verify(noticeSummaryPersistenceService, never()).saveSummary(eq(6L), any());
+
+        // 2주기(30초 뒤): 실패한 5건은 대기 중이므로 건너뛰고 새 공지를 처리
+        noticeSummaryBatchService.setClock(Clock.fixed(t0.plusSeconds(30), ZoneId.of("UTC")));
+        noticeSummaryBatchService.summarizePendingNotices();
+        verify(noticeSummaryPersistenceService).saveSummary(6L, summary);
+        verify(geminiSummaryService, times(1)).generateSummary("거절 공지1", "본문");
+    }
+
+    @Test
+    void 대기_시간이_지나면_실패했던_공지를_다시_시도한다() {
+        Instant t0 = Instant.parse("2026-12-11T00:00:00Z");
+        noticeSummaryBatchService.setClock(Clock.fixed(t0, ZoneId.of("UTC")));
+        Notice flaky = notice(1L, "일시 실패 공지", "본문");
+        AiSummaryDto summary = summary();
+        given(noticeRepository.findByNoticeSummaryIsNull(any(PageRequest.class))).willReturn(List.of(flaky));
+        given(geminiSummaryService.generateSummary("일시 실패 공지", "본문"))
+                .willThrow(new RuntimeException("timeout"))
+                .willReturn(summary);
+
+        noticeSummaryBatchService.summarizePendingNotices();                       // 실패 → 1분 대기
+        noticeSummaryBatchService.setClock(Clock.fixed(t0.plusSeconds(30), ZoneId.of("UTC")));
+        noticeSummaryBatchService.summarizePendingNotices();                       // 대기 중 → 건너뜀
+        verify(geminiSummaryService, times(1)).generateSummary("일시 실패 공지", "본문");
+
+        noticeSummaryBatchService.setClock(Clock.fixed(t0.plus(Duration.ofMinutes(1)), ZoneId.of("UTC")));
+        noticeSummaryBatchService.summarizePendingNotices();                       // 대기 끝 → 재시도 성공
+        verify(noticeSummaryPersistenceService).saveSummary(1L, summary);
     }
 }
